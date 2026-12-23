@@ -52,7 +52,7 @@ type serverSession struct {
 type serverStream struct {
 	network     byte
 	destination M.Socksaddr
-	pipe        *io.PipeWriter
+	pipe        *muxQueue //H
 }
 
 func (c *serverSession) recvLoop(cancel context.CancelCauseFunc) error {
@@ -121,11 +121,11 @@ func (c *serverSession) recv() error {
 	var stream *serverStream
 	switch status {
 	case StatusNew:
-		pipeIn, pipeOut := io.Pipe()
+		pipe := newMuxQueue() //H
 		stream = &serverStream{
 			network,
 			destination,
-			pipeOut,
+			pipe,
 		}
 		c.streamAccess.Lock()
 		c.streams[sessionID] = stream
@@ -139,14 +139,14 @@ func (c *serverSession) recv() error {
 			if network == NetworkTCP {
 				conn := &serverMuxConn{
 					sessionID,
-					pipeIn,
+					pipe,
 					c,
 				}
 				c.handler.NewConnectionEx(c.ctx, conn, c.source, destination, nil)
 			} else {
 				conn := &serverMuxPacketConn{
 					sessionID,
-					pipeIn,
+					pipe,
 					c,
 					destination,
 				}
@@ -189,10 +189,10 @@ func (c *serverSession) recv() error {
 	}
 
 	data := buf.NewSize(int(length))
-	defer data.Release()
 
 	_, err = data.ReadFullFrom(c.conn, int(length))
 	if err != nil {
+		data.Release() //H
 		return err
 	}
 
@@ -207,24 +207,16 @@ func (c *serverSession) recv() error {
 	return nil
 }
 
+// recvTo takes data over. //H
 func (c *serverSession) recvTo(stream *serverStream, data *buf.Buffer, destination M.Socksaddr) error {
 	if stream.network == NetworkTCP {
-		return common.Error(stream.pipe.Write(data.Bytes()))
-	} else {
-		err := binary.Write(stream.pipe, binary.BigEndian, uint16(data.Len()))
-		if err != nil {
-			return err
-		}
-		_, err = stream.pipe.Write(data.Bytes())
-		if err != nil {
-			return err
-		}
-		err = AddressSerializer.WriteAddrPort(stream.pipe, destination)
-		if err != nil {
-			return err
-		}
-		return nil
+		return stream.pipe.push(data, false) //H
 	}
+	packet, err := muxPacket(data, destination) //H
+	if err != nil {
+		return err
+	}
+	return stream.pipe.push(packet, true) //H
 }
 
 func (c *serverSession) writeBuffer(buffer *buf.Buffer) error {
@@ -269,7 +261,7 @@ func (c *serverSession) syncClose(sessionID uint16, hasError bool) error {
 
 type serverMuxConn struct {
 	sessionID uint16
-	pipe      *io.PipeReader
+	pipe      *muxQueue //H
 	session   *serverSession
 }
 
@@ -307,6 +299,7 @@ func (c *serverMuxConn) RearHeadroom() int {
 }
 
 func (c *serverMuxConn) Close() error {
+	defer c.pipe.discard() //H
 	return c.session.close(c.sessionID)
 }
 
@@ -338,7 +331,7 @@ var _ PacketConn = (*serverMuxPacketConn)(nil)
 
 type serverMuxPacketConn struct {
 	sessionID   uint16
-	pipe        *io.PipeReader
+	pipe        *muxQueue //H
 	session     *serverSession
 	destination M.Socksaddr
 }
@@ -427,6 +420,7 @@ func (c *serverMuxPacketConn) RearHeadroom() int {
 }
 
 func (c *serverMuxPacketConn) Close() error {
+	defer c.pipe.discard() //H
 	return c.session.close(c.sessionID)
 }
 
