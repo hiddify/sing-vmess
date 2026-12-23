@@ -81,6 +81,8 @@ type VisionConn struct {
 	paddingHeaderLen       int
 	directRead             bool
 	remainingBuffers       []*buf.Buffer
+	recordRemaining        int  //H: bytes of the current inner TLS record still to be written, -1 if unknown
+	recordType             byte //H
 }
 
 type EncryptionConn interface {
@@ -553,11 +555,20 @@ func (c *VisionConn) Write(p []byte) (n int, err error) {
 	c.filterAccess.Unlock()
 	if c.isPadding {
 		inputLen := len(p)
-		isComplete := isCompleteRecord(p)
+		// H: records span writes, so end the padding on the last record boundary in this write and
+		// send the rest after the switch. It only ended on a write that held whole records, which
+		// a busy connection may never make (Xray 3f47266d).
+		var end int                                                                             //H
+		end, c.recordRemaining, c.recordType = tlsRecordEnd(p, c.recordRemaining, c.recordType) //H
+		isComplete := isTLS && end > 0                                                          //H
+		var rest []byte                                                                         //H
+		if isComplete {                                                                         //H
+			p, rest = p[:end], p[end:] //H
+		} //H
 		buffers := reshapeBuffer(p)
 		switchToDirectAfterWrite := false
 		for i, buffer := range buffers {
-			if isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) && isComplete {
+			if isComplete { //H
 				if enableXTLS && c.canSplice {
 					switchToDirectAfterWrite = true
 				}
@@ -588,7 +599,7 @@ func (c *VisionConn) Write(p []byte) (n int, err error) {
 		}
 		err = c.writer.WriteVectorised(buffers)
 		if err == nil {
-			n = inputLen
+			n = inputLen - len(rest) //H
 			if switchToDirectAfterWrite {
 				c.directWrite.Store(true)
 				c.writer = bufio.NewVectorisedWriter(c.directConn)
@@ -596,6 +607,15 @@ func (c *VisionConn) Write(p []byte) (n int, err error) {
 			} else if !c.isPadding {
 				c.writeState.Store(visionStateEnded)
 			}
+			if len(rest) > 0 { //H: after the switch, unpadded
+				var restN int             //H
+				if c.directWrite.Load() { //H
+					restN, err = c.directConn.Write(rest) //H
+				} else { //H
+					restN, err = c.Conn.Write(rest) //H
+				} //H
+				n += restN //H
+			} //H
 		}
 		return
 	}
