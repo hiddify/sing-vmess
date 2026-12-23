@@ -282,6 +282,10 @@ func (c *serverMuxConn) Write(b []byte) (n int, err error) {
 }
 
 func (c *serverMuxConn) WriteBuffer(buffer *buf.Buffer) error {
+	if !c.session.isOpen(c.sessionID) { //H
+		buffer.Release()        //H
+		return io.ErrClosedPipe //H
+	} //H
 	dataLen := buffer.Len()
 	header := buf.With(buffer.ExtendHeader(8))
 	common.Must(
@@ -392,6 +396,10 @@ func (c *serverMuxPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error
 }
 
 func (c *serverMuxPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	if !c.session.isOpen(c.sessionID) { //H
+		buffer.Release()        //H
+		return io.ErrClosedPipe //H
+	} //H
 	dataLen := buffer.Len()
 	header := buf.With(buffer.ExtendHeader(9 + AddressSerializer.AddrPortLen(destination)))
 	common.Must(
